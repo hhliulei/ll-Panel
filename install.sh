@@ -61,7 +61,7 @@ sudo chown -R "$APP_NAME":"$APP_NAME" "$INSTALL_DIR"
 echo "[5/6] Installing systemd service..."
 sudo tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
-Description=AnGe-Panel
+Description=ll-Panel
 After=network-online.target
 Wants=network-online.target
 

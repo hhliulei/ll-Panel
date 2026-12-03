@@ -2,7 +2,7 @@
 
 ## Project Shape
 
-AnGe-Panel is a single-repository Go + Vue application.
+ll-Panel is a single-repository Go + Vue application.
 
 - Backend: Go module `sun-panel`, Gin, Gorm, SQLite/MySQL, sources at the repository root (`main.go`, `api/`, `router/`, `initialize/`, `models/`, `lib/`, `global/`, `structs/`).
 - Frontend: Vue 3 + Vite + TypeScript + Pinia + Naive UI under `src/`.
