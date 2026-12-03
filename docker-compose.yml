@@ -1,7 +1,7 @@
 services:
-  ange-panel:
+  ll-panel:
     image: ghcr.io/hhliulei/ll-panel:latest
-    container_name: ange-panel
+    container_name: ll-panel
     volumes:
       - ./data:/data
     ports:

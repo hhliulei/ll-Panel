@@ -5,7 +5,7 @@
 
 <img src="./doc/images/main-preview.jpg" width="100%" />
 
-# AnGe-Panel
+# ll-Panel
 
 [![Github](https://img.shields.io/badge/Github-123456?logo=github&labelColor=242424)](https://github.com/hhliulei/ll-Panel)
 [![docker](https://img.shields.io/badge/docker-123456?logo=docker&logoColor=fff&labelColor=1c7aed)](https://github.com/hhliulei/ll-Panel/pkgs/container/ll-panel) 
@@ -51,7 +51,7 @@ A perfect website navigation + webpage bookmarks panel.
 ## 🐳 Docker Deployment (Recommended)
 
 ```bash
-docker run -d --name ange-panel --restart=unless-stopped \
+docker run -d --name ll-panel --restart=unless-stopped \
   -p 3005:3005 \
   -v /root/ange-data:/data \
   ghcr.io/hhliulei/ll-panel:latest
@@ -63,8 +63,8 @@ Upgrade:
 
 ```bash
 docker pull ghcr.io/hhliulei/ll-panel:latest
-docker stop ange-panel && docker rm ange-panel
-docker run -d --name ange-panel --restart=unless-stopped \
+docker stop ll-panel && docker rm ange-panel
+docker run -d --name ll-panel --restart=unless-stopped \
   -p 3005:3005 \
   -v /root/ange-data:/data \
   ghcr.io/hhliulei/ll-panel:latest
