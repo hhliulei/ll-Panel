@@ -11,7 +11,7 @@ CHANNEL="release"  # reserved
 
 usage() {
   cat <<'USAGE'
-AnGe-Panel one-line installer (systemd)
+ll-Panel one-line installer (systemd)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/hhliulei/ll-Panel/main/scripts/install.sh | sudo bash -s -- [options]
@@ -157,7 +157,7 @@ main() {
   # systemd service
   cat > "/etc/systemd/system/${APP_NAME}.service" <<SERVICE
 [Unit]
-Description=AnGe-Panel
+Description=ll-Panel
 After=network.target
 
 [Service]
