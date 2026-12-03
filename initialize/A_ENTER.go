@@ -192,7 +192,7 @@ func Logo() {
 
 	versionInfo := cmn.GetSysVersionInfo()
 	fmt.Println("Version:", versionInfo.Version)
-	fmt.Println("Welcome to the AnGe-Panel.")
+	fmt.Println("Welcome to the ll-Panel.")
 	fmt.Println("Project address:", "https://github.com/hhliulei/ll-Panel")
 
 }
