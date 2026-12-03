@@ -117,7 +117,7 @@ function handleChangeLanuage(value: Language) {
         </div> -->
 
         <div class="login-powered flex justify-center">
-          Powered By <a href="https://github.com/hhliulei/ll-Panel" target="_blank" class="login-powered-link ml-[5px]">AnGe-Panel</a>
+          Powered By <a href="https://github.com/hhliulei/ll-Panel" target="_blank" class="login-powered-link ml-[5px]">ll-Panel</a>
         </div>
       </NForm>
     </NCard>
