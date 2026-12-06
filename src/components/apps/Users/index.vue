@@ -1,11 +1,13 @@
 <script lang="ts" setup>
-import { h, onMounted, reactive, ref } from 'vue'
-import { NAlert, NButton, NDataTable, NDropdown, NTag, useDialog, useMessage } from 'naive-ui'
-import type { DataTableColumns, PaginationProps } from 'naive-ui'
+import { computed, h, onMounted, reactive, ref } from 'vue'
+import { NButton, NDataTable, NDropdown, NInput, NTag, useDialog, useMessage } from 'naive-ui'
+import type { DataTableColumns } from 'naive-ui'
 import EditUser from './EditUser/index.vue'
 import { getPublicVisitUser, setPublicVisitUser, deletes as usersDeletes, getList as usersGetList } from '@/api/panel/users'
-import { SvgIcon } from '@/components/common'
+import { AppPagination, SvgIcon } from '@/components/common'
 import { useAuthStore } from '@/store'
+import { isImeComposing } from '@/utils/cmn'
+import { isApiErrorNotified } from '@/utils/request/apiMessage'
 import { t } from '@/locales'
 import { AdminAuthRole } from '@/enums/admin'
 
@@ -13,10 +15,11 @@ const message = useMessage()
 const authStore = useAuthStore()
 const tableIsLoading = ref<boolean>(false)
 const editUserDialogShow = ref<boolean>(false)
-const keyWord = ref<string>()
+const keyword = ref<string>('')
 const editUserUserInfo = ref<User.Info>()
 const dialog = useDialog()
 const publicVisitUserId = ref<number | null>(null)
+const userList = ref<User.Info[]>([])
 
 const createColumns = ({
   update,
@@ -28,13 +31,16 @@ const createColumns = ({
       title: t('common.username'),
       key: 'username',
       render(row: User.Info) {
-        let publicVisitHtml = ''
+        const badges = []
         if (publicVisitUserId.value && publicVisitUserId.value === row.id)
-          publicVisitHtml = `[${t('adminSettingUsers.pblicText')}]-`
-
+          badges.push(h(NTag, { size: 'tiny', type: 'success', bordered: false }, { default: () => t('adminSettingUsers.pblicText') }))
         if (row.username === authStore.userInfo?.username)
-          return `${publicVisitHtml}${row.username} (${t('adminSettingUsers.currentUseUsername')})`
-        return publicVisitHtml + row.username
+          badges.push(h(NTag, { size: 'tiny', type: 'info', bordered: false }, { default: () => t('adminSettingUsers.currentUseUsername') }))
+
+        return h('div', { class: 'flex items-center gap-1.5 flex-wrap' }, [
+          h('span', { class: 'font-medium' }, row.username || '-'),
+          ...badges,
+        ])
       },
     },
     {
@@ -47,9 +53,9 @@ const createColumns = ({
       render(row) {
         switch (row.role) {
           case AdminAuthRole.admin:
-            return h(NTag, { type: 'info' }, t('common.role.admin'))
+            return h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => t('common.role.admin') })
           case AdminAuthRole.regularUser:
-            return h(NTag, t('common.role.regularUser'))
+            return h(NTag, { size: 'small', bordered: false }, { default: () => t('common.role.regularUser') })
           default:
             return '-'
         }
@@ -57,24 +63,19 @@ const createColumns = ({
     },
     {
       title: t('common.action'),
-      key: '',
+      key: 'action',
+      width: 72,
       render(row) {
         const btn = h(
           NButton,
           {
-            strong: true,
-            tertiary: true,
-            size: 'small',
+            'strong': true,
+            'tertiary': true,
+            'size': 'small',
+            'title': t('common.action'),
+            'aria-label': t('common.action'),
           },
-          {
-            default() {
-              return h(
-                SvgIcon, {
-                  icon: 'mingcute:more-1-fill',
-                },
-              )
-            },
-          },
+          { default: () => h(SvgIcon, { icon: 'lucide:ellipsis' }) },
         )
 
         return h(NDropdown, {
@@ -85,18 +86,26 @@ const createColumns = ({
                 update(row)
                 break
               case 'publicMode':
-                // 取消
                 if (publicVisitUserId.value && publicVisitUserId.value === row.id) {
-                  setPublicVisitUser(null).then(({ code }) => {
-                    if (code === 0)
+                  setPublicVisitUser(null).then(({ code, msg }) => {
+                    if (code === 0) {
                       publicVisitUserId.value = null
+                      message.success(t('common.success'))
+                    }
+                    else {
+                      message.error(msg || t('common.failed'))
+                    }
                   })
                 }
                 else {
-                // 设置
-                  setPublicVisitUser(row.id as number).then(({ code }) => {
-                    if (code === 0)
+                  setPublicVisitUser(row.id as number).then(({ code, msg }) => {
+                    if (code === 0) {
                       publicVisitUserId.value = row.id as number
+                      message.success(t('common.success'))
+                    }
+                    else {
+                      message.error(msg || t('common.failed'))
+                    }
                   })
                 }
                 break
@@ -106,29 +115,25 @@ const createColumns = ({
                   content: t('adminSettingUsers.deletePromptContent', { name: row.name, username: row.username }),
                   positiveText: t('common.confirm'),
                   negativeText: t('common.cancel'),
+                  transformOrigin: 'center',
                   onPositiveClick: () => {
                     deletes([row.id as number])
                   },
                 })
                 break
-
               default:
                 break
             }
           },
           options: [
+            { label: t('common.edit'), key: 'update' },
             {
-              label: t('common.edit'),
-              key: 'update',
-            },
-            {
-              label: t('adminSettingUsers.setOrUnsetPublicMode'),
+              label: (publicVisitUserId.value && publicVisitUserId.value === row.id)
+                ? t('adminSettingUsers.unsetPublicMode')
+                : t('adminSettingUsers.setPublicMode'),
               key: 'publicMode',
             },
-            {
-              label: t('common.delete'),
-              key: 'delete',
-            },
+            { label: t('common.delete'), key: 'delete' },
           ],
         }, { default: () => btn })
       },
@@ -136,89 +141,128 @@ const createColumns = ({
   ]
 }
 
-const userList = ref<User.Info[]>()
-
-const columns = createColumns({
+const columns = computed<DataTableColumns<User.Info>>(() => createColumns({
   update(row: User.Info) {
-    editUserUserInfo.value = row
+    editUserUserInfo.value = { ...row }
     editUserDialogShow.value = true
   },
-})
+}))
+
+const userPageSizes = [10, 30, 50, 100]
+
 const pagination = reactive({
   page: 1,
-  showSizePicker: true,
-  pageSizes: [10, 30, 50, 100, 200],
   pageSize: 10,
   itemCount: 0,
-  onChange: (page: number) => {
-    pagination.page = page
-    getList(null)
-  },
-  onUpdatePageSize: (pageSize: number) => {
-    pagination.pageSize = pageSize
-    pagination.page = 1
-    getList(null)
-  },
-  prefix(item: PaginationProps) {
-    return t('adminSettingUsers.userCountText', { count: item.itemCount })
-  },
 })
 
 function handlePageChange(page: number) {
+  pagination.page = page
   getList(page)
 }
 
-// 添加
-function handleAdd() {
-  editUserDialogShow.value = true
-  editUserUserInfo.value = {}
+function handlePageSizeChange(pageSize: number) {
+  pagination.pageSize = pageSize
+  pagination.page = 1
+  getList(1)
 }
 
-function handelDone() {
+function handleSearchEnter(e: KeyboardEvent) {
+  if (isImeComposing(e))
+    return
+  handleSearch()
+}
+
+function handleSearch() {
+  pagination.page = 1
+  getList(1)
+}
+
+function handleAdd() {
+  editUserUserInfo.value = {}
+  editUserDialogShow.value = true
+}
+
+function handleDone() {
   editUserDialogShow.value = false
   message.success(t('common.success'))
   getList(null)
 }
 
-async function getList(page: number | null) {
-  tableIsLoading.value = true
-  const req: AdminUserManage.GetListRequest = {
-    page: page || pagination.page,
-    limit: pagination.pageSize,
-  }
-  if (keyWord.value !== '')
-    req.keyWord = keyWord.value
+let userListSeq = 0
 
-  const { data } = await usersGetList<Common.ListResponse<User.Info[]>>(req)
-  pagination.itemCount = data.count
-  if (data.list)
-    userList.value = data.list
-  tableIsLoading.value = false
+async function getList(page: number | null) {
+  const seq = ++userListSeq
+  tableIsLoading.value = true
+  try {
+    const req: AdminUserManage.GetListRequest = {
+      page: page || pagination.page,
+      limit: pagination.pageSize,
+    }
+    const kw = keyword.value.trim()
+    if (kw)
+      req.keyword = kw
+
+    const { code, data } = await usersGetList<Common.ListResponse<User.Info[]>>(req)
+    if (seq !== userListSeq)
+      return
+    if (code === 0) {
+      pagination.itemCount = data.count || 0
+      userList.value = data.list || []
+    }
+  }
+  finally {
+    if (seq === userListSeq)
+      tableIsLoading.value = false
+  }
 }
 
 async function deletes(ids: number[]) {
-  const { code } = await usersDeletes(ids)
-  if (code === 0) {
+  const res = await usersDeletes(ids)
+  if (res.code === 0) {
     message.success(t('common.deleteSuccess'))
     getList(null)
+  }
+  else if (!isApiErrorNotified(res)) {
+    message.error(res.msg || t('common.deleteFail'))
   }
 }
 
 onMounted(() => {
-  getPublicVisitUser<User.Info>().then(({ data }) => {
-    publicVisitUserId.value = data.id || null
+  getPublicVisitUser<User.Info>().then(({ code, data }) => {
+    if (code === 0)
+      publicVisitUserId.value = data?.id || null
   })
-  getList(null)
+  getList(1)
 })
 </script>
 
 <template>
-  <div class="overflow-auto pt-2">
-    <NAlert type="info" :bordered="false">
+  <div class="sp-users-wrap">
+    <div class="sp-users-notice">
       {{ $t('adminSettingUsers.alertText') }}
-    </NAlert>
-    <div class="my-[10px]">
-      <NButton type="primary" size="small" ghost @click="handleAdd">
+    </div>
+
+    <div class="sp-users-toolbar">
+      <div class="flex items-center gap-2 flex-1 max-w-[300px]">
+        <NInput
+          v-model:value="keyword"
+          size="small"
+          clearable
+          :input-props="{ type: 'search', enterkeyhint: 'search', autocorrect: 'off', autocapitalize: 'none', spellcheck: false }"
+          :placeholder="$t('adminSettingUsers.searchPlaceholder')"
+          @keydown.enter="handleSearchEnter"
+          @clear="handleSearch"
+        />
+        <NButton size="small" secondary @click="handleSearch">
+          {{ $t('common.search') }}
+        </NButton>
+      </div>
+
+      <NButton type="primary" size="small" @click="handleAdd">
+        <template #icon>
+          <SvgIcon icon="lucide:user-plus" />
+        </template>
         {{ $t('common.add') }}
       </NButton>
     </div>
@@ -226,13 +270,44 @@ onMounted(() => {
     <NDataTable
       :columns="columns"
       :data="userList"
-      :pagination="pagination"
+      :pagination="false"
       :bordered="false"
       :loading="tableIsLoading"
       :remote="true"
-
-      @update:page="handlePageChange"
     />
-    <EditUser v-model:visible="editUserDialogShow" :user-info="editUserUserInfo" @done="handelDone" />
+
+    <AppPagination
+      :page="pagination.page"
+      :page-size="pagination.pageSize"
+      :item-count="pagination.itemCount"
+      :page-sizes="userPageSizes"
+      :bordered="false"
+      @update:page="handlePageChange"
+      @update:page-size="handlePageSizeChange"
+    />
+
+    <EditUser v-model:visible="editUserDialogShow" :user-info="editUserUserInfo" @done="handleDone" />
   </div>
 </template>
+
+<style scoped>
+.sp-users-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sp-users-notice {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--sp-ink-secondary);
+}
+
+.sp-users-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+</style>
