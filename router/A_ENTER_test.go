@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/gin-gonic/gin"
 )
@@ -161,5 +162,98 @@ func TestUntrustedProxyIgnoresSpoofedXFF(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if gotIP != "198.51.100.7" {
 		t.Fatalf("expected spoofed XFF ignored, got client IP %q", gotIP)
+	}
+}
+
+func TestEmbeddedWebFSServing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	customDir := t.TempDir()
+	memFS := fstest.MapFS{
+		"index.html":        &fstest.MapFile{Data: []byte(`<!DOCTYPE html><html><head><link rel="stylesheet" href="/custom/index.css"></head><body>OK<script defer src="/custom/index.js"></script></body></html>`)},
+		"assets/app.js":     &fstest.MapFile{Data: []byte(`console.log("ok")`)},
+		"sw.js":                    &fstest.MapFile{Data: []byte(`self.addEventListener("install",()=>{})`)},
+		"extension-bridge.js":      &fstest.MapFile{Data: []byte(`window.__ANGE_PANEL_EXT_BRIDGE__=true;`)},
+		"ange-panel-extension.zip": &fstest.MapFile{Data: []byte("PK\x03\x04test-zip")},
+		"favicon.svg":              &fstest.MapFile{Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)},
+	}
+
+	src := webAssetSource{
+		embedFS:    memFS,
+		customDirs: []string{customDir},
+	}
+
+	r := gin.New()
+	r.Use(staticCacheControl("/uploads/"))
+	r.GET("/", serveIndexHTMLFromSource(src))
+	r.GET("/sw.js", serveSingleWebFile(src, "sw.js"))
+	r.GET("/extension-bridge.js", serveSingleWebFile(src, "extension-bridge.js"))
+	r.GET("/ange-panel-extension.zip", serveSingleWebFile(src, "ange-panel-extension.zip"))
+	r.GET("/favicon.svg", serveSingleWebFile(src, "favicon.svg"))
+	mountWebSubDir(r, "/assets", src, "assets")
+
+	// 1. 内嵌 index.html 正常提供，且缺失 custom 文件时自动剔除标签并返回强 ETag
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), "OK") {
+		t.Fatalf("expected 200 embedded index, got %d %s", w1.Code, w1.Body.String())
+	}
+	if strings.Contains(w1.Body.String(), "/custom/index.css") {
+		t.Fatalf("expected missing custom css omitted in embedded mode")
+	}
+	etag := w1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("expected ETag on embedded index")
+	}
+
+	// 2. 放入外部 custom/index.css 后，内嵌模式依然动态加载该标签
+	if err := os.WriteFile(filepath.Join(customDir, "index.css"), []byte("body{color:teal}"), 0644); err != nil {
+		t.Fatalf("write custom css: %v", err)
+	}
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(w2.Body.String(), "/custom/index.css") || w2.Header().Get("ETag") == etag {
+		t.Fatalf("expected embedded index to pick up external custom/index.css and update ETag")
+	}
+
+	// 3. 内嵌 /assets/* 正常带 immutable，缺失文件 404 不带 immutable
+	w3 := httptest.NewRecorder()
+	r.ServeHTTP(w3, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
+	if w3.Code != http.StatusOK || !strings.Contains(w3.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected 200 immutable for embedded asset, got %d %q", w3.Code, w3.Header().Get("Cache-Control"))
+	}
+	w4 := httptest.NewRecorder()
+	r.ServeHTTP(w4, httptest.NewRequest(http.MethodGet, "/assets/missing.js", nil))
+	if w4.Code != http.StatusNotFound || strings.Contains(w4.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected 404 without immutable for missing embedded asset, got %d %q", w4.Code, w4.Header().Get("Cache-Control"))
+	}
+
+	// 4. 内嵌 /sw.js 仍保持严格 no-store
+	w5 := httptest.NewRecorder()
+	r.ServeHTTP(w5, httptest.NewRequest(http.MethodGet, "/sw.js", nil))
+	if w5.Code != http.StatusOK || !strings.Contains(w5.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected 200 no-store for embedded /sw.js, got %d %q", w5.Code, w5.Header().Get("Cache-Control"))
+	}
+
+	// 5. 内嵌 /extension-bridge.js 正常返回并带 no-cache（允许升级后即时更新）
+	w6 := httptest.NewRecorder()
+	r.ServeHTTP(w6, httptest.NewRequest(http.MethodGet, "/extension-bridge.js", nil))
+	if w6.Code != http.StatusOK || !strings.Contains(w6.Body.String(), "__ANGE_PANEL_EXT_BRIDGE__") {
+		t.Fatalf("expected 200 embedded /extension-bridge.js, got %d %q", w6.Code, w6.Body.String())
+	}
+	if !strings.Contains(w6.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("expected no-cache for /extension-bridge.js, got %q", w6.Header().Get("Cache-Control"))
+	}
+
+	// 6. 内嵌 /ange-panel-extension.zip 正常下载并带附件头与 no-cache
+	w7 := httptest.NewRecorder()
+	r.ServeHTTP(w7, httptest.NewRequest(http.MethodGet, "/ange-panel-extension.zip", nil))
+	if w7.Code != http.StatusOK || !strings.HasPrefix(w7.Body.String(), "PK") {
+		t.Fatalf("expected 200 embedded /ange-panel-extension.zip, got %d %q", w7.Code, w7.Body.String())
+	}
+	if !strings.Contains(w7.Header().Get("Content-Disposition"), "ange-panel-extension.zip") {
+		t.Fatalf("expected attachment header for /ange-panel-extension.zip, got %q", w7.Header().Get("Content-Disposition"))
+	}
+	if !strings.Contains(w7.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("expected no-cache for /ange-panel-extension.zip, got %q", w7.Header().Get("Cache-Control"))
 	}
 }

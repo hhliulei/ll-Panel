@@ -181,6 +181,11 @@ declare namespace Panel {
         webpageListGapPx?: number
         iconRowGapPx?: number
         iconColGapPx?: number
+
+        // Custom names for global multi-link slots (0-based slot index -> display name)
+        linkSlotNames?: Record<string, string>
+        // Only show items that define a URL for the active multi-link slot
+        linkSlotFilterOnly?: boolean
     }
 
     interface userConfig {

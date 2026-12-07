@@ -3,7 +3,9 @@ package panel
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -17,6 +19,7 @@ import (
 	"sun-panel/models"
 	"sun-panel/models/datatype"
 	"testing"
+	"unicode/utf8"
 )
 
 func makeTestPNGBytes(t *testing.T, c color.RGBA) []byte {
@@ -378,7 +381,7 @@ func TestBackupZipExportAndCrossUserRestoreWithIconsAndBackground(t *testing.T) 
 		t.Fatalf("expected 5 file records for u2, got %d", len(u2Files))
 	}
 
-	// 3. 再次以追加模式导入同一 ZIP（不覆盖样式），分组顺延不重复写入 file 表
+	// 3. 再次以追加模式导入同一 ZIP（不覆盖样式）：已有完整域名站点应全部自动跳过，不产生重复分组与重复文件记录
 	wApp := httptest.NewRecorder()
 	reqApp := makeMultipartZipReq(t, "/backup/import", zipBytes, map[string]string{
 		"mode":        "append",
@@ -386,8 +389,21 @@ func TestBackupZipExportAndCrossUserRestoreWithIconsAndBackground(t *testing.T) 
 		"importStyle": "false",
 	})
 	r2.ServeHTTP(wApp, reqApp)
-	if err := json.Unmarshal(wApp.Body.Bytes(), &impResp); err != nil || impResp.Code != 0 || impResp.Data.StyleRestored {
+	var impAppResp struct {
+		Code int `json:"code"`
+		Data struct {
+			Groups        int  `json:"groups"`
+			Items         int  `json:"items"`
+			SkippedItems  int  `json:"skippedItems"`
+			Files         int  `json:"files"`
+			StyleRestored bool `json:"styleRestored"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wApp.Body.Bytes(), &impAppResp); err != nil || impAppResp.Code != 0 || impAppResp.Data.StyleRestored {
 		t.Fatalf("append zip failed: %s", wApp.Body.String())
+	}
+	if impAppResp.Data.Items != 0 || impAppResp.Data.Groups != 0 || impAppResp.Data.SkippedItems != 3 {
+		t.Fatalf("expected all 3 existing domain items skipped on duplicate append zip, got %+v", impAppResp.Data)
 	}
 	var u2FileCountAfter int64
 	db.Model(&models.File{}).Where("user_id = ?", u2.ID).Count(&u2FileCountAfter)
@@ -396,8 +412,115 @@ func TestBackupZipExportAndCrossUserRestoreWithIconsAndBackground(t *testing.T) 
 	}
 	var u2WebGroups []models.ItemIconGroup
 	db.Order("sort ASC").Where("user_id = ? AND group_type = ?", u2.ID, "website").Find(&u2WebGroups)
-	if len(u2WebGroups) != 2 || u2WebGroups[0].Sort >= u2WebGroups[1].Sort {
-		t.Fatalf("expected appended group sort strictly greater than existing, got %+v", u2WebGroups)
+	if len(u2WebGroups) != 1 {
+		t.Fatalf("expected no duplicate group created when all items skipped, got %+v", u2WebGroups)
+	}
+}
+
+func TestImportAppendSkipsExistingByFullDomain(t *testing.T) {
+	db, _ := setupPanelTestEnv(t)
+
+	u := models.User{Username: "u_domain_dedup", Name: "DomainDedup", Status: 1, Role: 2}
+	if err := db.Create(&u).Error; err != nil {
+		t.Fatalf("create user failed: %v", err)
+	}
+
+	gExist := models.ItemIconGroup{Title: "常用工具", Sort: 1, GroupType: "website", UserId: u.ID, Icon: "lucide:folder"}
+	db.Create(&gExist)
+	db.Create(&models.ItemIcon{
+		Title:           "Google",
+		Url:             "https://www.google.com",
+		OpenMethod:      2,
+		Sort:            1,
+		ItemIconGroupId: int(gExist.ID),
+		UserId:          u.ID,
+	})
+	db.Create(&models.ItemIcon{
+		Title:           "ll-Panel Panel",
+		Url:             "http://192.168.3.21:3005/",
+		OpenMethod:      2,
+		Sort:            2,
+		ItemIconGroupId: int(gExist.ID),
+		UserId:          u.ID,
+	})
+
+	iconAPI := ItemIcon{}
+	r := newTestRouterWithUser(u)
+	r.POST("/importAppend", iconAPI.ImportAppend)
+
+	payload, _ := json.Marshal(map[string]any{
+		"groups": []map[string]any{
+			{
+				// 同名分组：重复域名跳过，新域名直接合并进已有「常用工具」末尾
+				"title": "常用工具",
+				"sort":  1,
+				"children": []map[string]any{
+					{"title": "Google Slash", "url": "https://www.google.com/", "openMethod": 2},
+					{"title": "Google Path", "url": "https://www.google.com/adasdasfdsadf?q=1#top", "openMethod": 2},
+					{"title": "Google HTTP80", "url": "http://WWW.GOOGLE.COM:80/foo", "openMethod": 2},
+					{"title": "Google HTTPS443", "url": "https://www.google.com:443/bar", "openMethod": 2},
+					{"title": "Gmail", "url": "https://mail.google.com/mail", "openMethod": 2},
+					{"title": "Same LAN Port", "url": "http://192.168.3.21:3005/settings", "openMethod": 2},
+					{"title": "Diff LAN Port", "url": "http://192.168.3.21:8080/", "openMethod": 2},
+				},
+			},
+			{
+				// 全部命中的分组：不应创建空组
+				"title": "全重复分组",
+				"sort":  2,
+				"children": []map[string]any{
+					{"title": "Google Again", "url": "https://www.google.com/another", "openMethod": 2},
+				},
+			},
+			{
+				// 新分组含批内同完整域名重复：只保留第一条
+				"title": "代码平台",
+				"sort":  3,
+				"children": []map[string]any{
+					{"title": "GitHub A", "url": "https://github.com/a", "openMethod": 2},
+					{"title": "GitHub B", "url": "https://github.com/b/c", "openMethod": 2},
+				},
+			},
+		},
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/importAppend", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			Groups       int `json:"groups"`
+			Items        int `json:"items"`
+			SkippedItems int `json:"skippedItems"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Code != 0 {
+		t.Fatalf("importAppend failed: %s", w.Body.String())
+	}
+	// 新增 3 条（mail.google.com、192.168.3.21:8080、github.com），跳过 7 条
+	if resp.Data.Items != 3 || resp.Data.SkippedItems != 7 || resp.Data.Groups != 2 {
+		t.Fatalf("unexpected dedup stats: %+v (want items=3, skipped=7, groups=2)", resp.Data)
+	}
+
+	var groups []models.ItemIconGroup
+	db.Order("sort ASC").Where("user_id = ?", u.ID).Find(&groups)
+	if len(groups) != 2 || groups[0].Title != "常用工具" || groups[1].Title != "代码平台" {
+		t.Fatalf("expected 2 groups [常用工具, 代码平台], got %+v", groups)
+	}
+
+	var existItems []models.ItemIcon
+	db.Order("sort ASC").Where("item_icon_group_id = ?", groups[0].ID).Find(&existItems)
+	if len(existItems) != 4 || existItems[2].Title != "Gmail" || existItems[3].Title != "Diff LAN Port" {
+		t.Fatalf("expected existing group to receive merged non-duplicate items, got %+v", existItems)
+	}
+
+	var codeItems []models.ItemIcon
+	db.Order("sort ASC").Where("item_icon_group_id = ?", groups[1].ID).Find(&codeItems)
+	if len(codeItems) != 1 || codeItems[0].Title != "GitHub A" {
+		t.Fatalf("expected batch-level domain dedup to keep first GitHub item only, got %+v", codeItems)
 	}
 }
 
@@ -483,5 +606,112 @@ func TestBackupZipImportSecurityRejections(t *testing.T) {
 				t.Fatalf("expected %s rejected, got %s", tc.name, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestImportAppendTruncatesLongGroupTitleAndSafeBatchesLargeIcons(t *testing.T) {
+	db, _ := setupPanelTestEnv(t)
+
+	u := models.User{Username: "u_long_batch", Name: "LongBatch", Status: 1, Role: 2}
+	if err := db.Create(&u).Error; err != nil {
+		t.Fatalf("create user failed: %v", err)
+	}
+
+	// 超过 varchar(50) 的长目录名（含中文与 Emoji）
+	longTitle := "🔥超长收藏夹目录名称测试一二三四五六七八九十零一二三四五六七八九十零一二三四五六七八九十零一二三四五六七八九十额外尾部"
+	expectedTruncated := string([]rune(longTitle)[:maxGroupTitleRunes])
+
+	// 构造 ~32KB base64 PNG 数据（每批 512KB 上限下会触发按字节动态切分，且总条数 35 超过 20 条上限）
+	rawPad := bytes.Repeat([]byte{0x41}, 24*1024)
+	largeDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPad)
+
+	items := make([]map[string]any, 0, 35)
+	for i := 0; i < 35; i++ {
+		items = append(items, map[string]any{
+			"title":      fmt.Sprintf("⭐书签项目-%02d", i+1),
+			"url":        fmt.Sprintf("https://batch-%02d.example.com/page", i+1),
+			"openMethod": 2,
+			"icon": map[string]any{
+				"itemType": 2,
+				"src":      largeDataURI,
+			},
+		})
+	}
+
+	iconAPI := ItemIcon{}
+	r := newTestRouterWithUser(u)
+	r.POST("/importAppend", iconAPI.ImportAppend)
+
+	payload, _ := json.Marshal(map[string]any{
+		"groups": []map[string]any{
+			{
+				"title":     longTitle,
+				"icon":      "lucide:folder",
+				"groupType": "website",
+				"items":     items,
+			},
+		},
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/importAppend", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			Groups int `json:"groups"`
+			Items  int `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Code != 0 || resp.Data.Groups != 1 || resp.Data.Items != 35 {
+		t.Fatalf("importAppend failed: %s", w.Body.String())
+	}
+
+	var groups []models.ItemIconGroup
+	db.Where("user_id = ?", u.ID).Find(&groups)
+	if len(groups) != 1 {
+		t.Fatalf("expected 1 group, got %d", len(groups))
+	}
+	if utf8.RuneCountInString(groups[0].Title) != maxGroupTitleRunes || groups[0].Title != expectedTruncated {
+		t.Fatalf("group title mismatch: got %q (%d runes), want %q (%d runes)",
+			groups[0].Title, utf8.RuneCountInString(groups[0].Title), expectedTruncated, maxGroupTitleRunes)
+	}
+
+	// 再次导入同一截断后标题的新增站点，验证与已有分组复用合并而不产生重复分组
+	payload2, _ := json.Marshal(map[string]any{
+		"groups": []map[string]any{
+			{
+				"title":     expectedTruncated,
+				"icon":      "lucide:folder",
+				"groupType": "website",
+				"items": []map[string]any{
+					{
+						"title":      "新站点",
+						"url":        "https://batch-extra.example.com/",
+						"openMethod": 2,
+					},
+				},
+			},
+		},
+	})
+	w2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/importAppend", bytes.NewReader(payload2))
+	req2.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), `"code":0`) {
+		t.Fatalf("second importAppend failed: %s", w2.Body.String())
+	}
+
+	var groupCount int64
+	db.Model(&models.ItemIconGroup{}).Where("user_id = ?", u.ID).Count(&groupCount)
+	if groupCount != 1 {
+		t.Fatalf("expected truncated group title to merge into existing group, got %d groups", groupCount)
+	}
+	var itemCount int64
+	db.Model(&models.ItemIcon{}).Where("user_id = ? AND item_icon_group_id = ?", u.ID, groups[0].ID).Count(&itemCount)
+	if itemCount != 36 {
+		t.Fatalf("expected 36 items total, got %d", itemCount)
 	}
 }

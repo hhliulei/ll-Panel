@@ -32,13 +32,16 @@ type ItemIcon struct {
 }
 
 const (
-	maxBatchAddIcons       = 100
-	maxSortItemsPerRequest = 500
-	maxOverwriteGroups     = 200
-	maxOverwriteTotalItems = 5000
-	maxIconConfigJSONBytes = 64*1024 - 1
-	maxItemNoteRunes       = 4000
-	maxUrlTitleRunes       = 30
+	maxBatchAddIcons        = 100
+	maxSortItemsPerRequest  = 500
+	maxOverwriteGroups      = 200
+	maxOverwriteTotalItems  = 5000
+	maxIconConfigJSONBytes  = 64*1024 - 1
+	maxItemNoteRunes        = 4000
+	maxUrlTitleRunes        = 30
+	maxGroupTitleRunes      = 50
+	importItemBatchMaxCount = 20
+	importItemBatchMaxBytes = 512 * 1024
 )
 
 var (
@@ -760,7 +763,7 @@ func (a *ItemIcon) ImportOverwrite(c *gin.Context) {
 		apiReturn.ErrorParamFomat(c, err.Error())
 		return
 	}
-	prepared, totalItems, err := prepareImportGroups(userInfo.ID, req.Groups, nil)
+	prepared, _, err := prepareImportGroups(userInfo.ID, req.Groups, nil)
 	if err != nil {
 		apiReturn.ErrorParamFomat(c, err.Error())
 		return
@@ -769,16 +772,20 @@ func (a *ItemIcon) ImportOverwrite(c *gin.Context) {
 	unlock := lockGroupInit(userInfo.ID)
 	defer unlock()
 
+	var stats importSaveStats
 	txErr := global.Db.Transaction(func(tx *gorm.DB) error {
-		return savePreparedGroupsInTx(tx, userInfo.ID, "overwrite", prepared)
+		var saveErr error
+		stats, saveErr = savePreparedGroupsInTx(tx, userInfo.ID, "overwrite", prepared)
+		return saveErr
 	})
 	if txErr != nil {
 		apiReturn.ErrorDatabase(c, txErr.Error())
 		return
 	}
 	apiReturn.SuccessData(c, gin.H{
-		"groups": len(prepared),
-		"items":  totalItems,
+		"groups":       stats.Groups,
+		"items":        stats.Items,
+		"skippedItems": stats.SkippedItems,
 	})
 }
 

@@ -4,16 +4,16 @@ import (
 	"encoding/json"
 	"log"
 	"os"
-	"path"
+	"path/filepath"
+	"strings"
 	"sun-panel/lib/cmn"
 	"sun-panel/models"
 	"sun-panel/models/datatype"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"gorm.io/driver/mysql"
 	_ "gorm.io/driver/mysql"
-	"gorm.io/driver/sqlite"
-	_ "gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
@@ -39,6 +39,7 @@ type MySQLConfig struct {
 
 type SQLiteConfig struct {
 	Filename string
+	SeedDir  string
 }
 
 func DbInit(dbClient DbClient) (db *gorm.DB, dbErr error) {
@@ -81,13 +82,17 @@ func (d *MySQLConfig) Connect() (db *gorm.DB, err error) {
 func (d *SQLiteConfig) Connect() (db *gorm.DB, err error) {
 	filePath := d.Filename
 
-	// If database file does not exist, try to seed it from ./seed/database/database.db
+	// If database file does not exist, try to seed it from seed/database/database.db
 	// This provides a safe, deterministic “base template” without overwriting existing user data.
 	if ok, _ := cmn.PathExists(filePath); !ok {
-		seedDb := path.Join("seed", "database", "database.db")
+		seedBase := strings.TrimSpace(d.SeedDir)
+		if seedBase == "" {
+			seedBase = "seed"
+		}
+		seedDb := filepath.Join(seedBase, "database", "database.db")
 		if seedOk, _ := cmn.PathExists(seedDb); seedOk {
 			// ensure parent dir exists
-			_ = os.MkdirAll(path.Dir(filePath), 0700)
+			_ = os.MkdirAll(filepath.Dir(filePath), 0700)
 			if errCopy := copyFile(seedDb, filePath); errCopy != nil {
 				// do not hard fail; fallback to empty db creation
 				log.Println("seed db copy failed:", errCopy)
@@ -96,12 +101,13 @@ func (d *SQLiteConfig) Connect() (db *gorm.DB, err error) {
 	}
 
 	exists := false
-	if exists, err = cmn.PathExists(path.Dir(filePath)); err != nil {
+	parentDir := filepath.Dir(filePath)
+	if exists, err = cmn.PathExists(parentDir); err != nil {
 		return
 	} else {
 		// 创建文件夹
 		if !exists {
-			if err = os.MkdirAll(path.Dir(filePath), 0700); err != nil {
+			if err = os.MkdirAll(parentDir, 0700); err != nil {
 				return
 			}
 		}
@@ -134,6 +140,23 @@ func (d *SQLiteConfig) Connect() (db *gorm.DB, err error) {
 	return
 }
 
+// CloseDatabase 优雅关闭数据库连接；针对 SQLite 先执行 WAL checkpoint(TRUNCATE) 确保路由器/主机停机不丢数据。
+func CloseDatabase(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	if db.Dialector != nil && strings.EqualFold(db.Dialector.Name(), "sqlite") {
+		if err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error; err != nil {
+			log.Printf("sqlite wal_checkpoint warning: %v", err)
+		}
+	}
+	sqlDb, err := db.DB()
+	if err != nil || sqlDb == nil {
+		return err
+	}
+	return sqlDb.Close()
+}
+
 // 日志
 func GetLogger() logger.Interface {
 	return logger.New(
@@ -151,9 +174,14 @@ func GetLogger() logger.Interface {
 // 创建数据库
 func CreateDatabase(driver string, db *gorm.DB) error {
 
-	// mysql特殊处理
+	// mysql特殊处理：建表显式指定 utf8mb4，避免书签标题/分组名含 Emoji 等 4 字节字符时写入报错
 	if driver == MYSQL {
-		db = db.Set("gorm:table_options", "ENGINE=InnoDB")
+		db = db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
+	}
+
+	// 清理历史软删除残留的 user 记录，避免与 user.username 唯一索引冲突导致无法重建同名账号
+	if db.Migrator().HasTable(&models.User{}) {
+		_ = db.Unscoped().Where("deleted_at IS NOT NULL").Delete(&models.User{}).Error
 	}
 
 	// 在为 UserConfig.user_id 建唯一索引前，安全清理历史可能残留的重复 user_id 行（保留最新一条）
@@ -177,8 +205,52 @@ func CreateDatabase(driver string, db *gorm.DB) error {
 		&models.ModuleConfig{},
 		&models.Notice{},
 	)
+	if err != nil {
+		return err
+	}
 
-	return err
+	if driver == MYSQL {
+		ensureMySQLTablesUTF8MB4(db, []string{
+			"user",
+			"system_setting",
+			"item_icon",
+			"user_config",
+			"file",
+			"item_icon_group",
+			"module_config",
+			"notice",
+		})
+	}
+
+	return nil
+}
+
+// ensureMySQLTablesUTF8MB4 为存量 MySQL 非 utf8mb4 数据表平滑升级字符集，
+// 避免导入含 Emoji 等 4 字节 UTF-8 字符的书签标题或目录名时触发 Error 1366。
+func ensureMySQLTablesUTF8MB4(db *gorm.DB, tableNames []string) {
+	if db == nil || len(tableNames) == 0 {
+		return
+	}
+	for _, tbl := range tableNames {
+		var collation string
+		if err := db.Raw(
+			`SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+			tbl,
+		).Scan(&collation).Error; err != nil {
+			log.Printf("mysql check collation for table %s warning: %v", tbl, err)
+			continue
+		}
+		collation = strings.TrimSpace(strings.ToLower(collation))
+		if collation == "" || strings.HasPrefix(collation, "utf8mb4") {
+			continue
+		}
+		alterSQL := "ALTER TABLE `" + tbl + "` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+		if alterErr := db.Exec(alterSQL).Error; alterErr != nil {
+			log.Printf("mysql convert table %s to utf8mb4 warning: %v", tbl, alterErr)
+		} else {
+			log.Printf("mysql converted table %s (was %s) to utf8mb4", tbl, collation)
+		}
+	}
 }
 
 // 初始化一个用户,一个用户都没有的时候创建一个

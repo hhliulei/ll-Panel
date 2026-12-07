@@ -41,7 +41,7 @@ const (
 	igoutuPreviewRateWindow  = time.Minute
 	igoutuPreviewRateMaxHits = 240
 	igoutuUserMaxIcons       = 2000
-	igoutuUserAgent          = "Mozilla/5.0 (compatible; ll-Panel/2.25)"
+	igoutuUserAgent          = "Mozilla/5.0 (compatible; ll-Panel/2.37)"
 )
 
 var (
